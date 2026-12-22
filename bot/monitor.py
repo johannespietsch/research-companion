@@ -57,6 +57,10 @@ MAX_ANALYSES_PER_CYCLE = 12
 # next poll instead of being transcribed from the wrong track / by Whisper;
 # after it, the normal fallbacks apply. The poll interval is the retry cadence.
 CAPTIONS_GRACE = timedelta(hours=3)
+# YouTube's feed endpoint routinely 404s/5xxs for valid channels for a few
+# hours at a time (overnight UTC, see #129). A fetch failure only warns once a
+# subscription has failed this many polls in a row — longer than those windows.
+FEED_FAILURE_ALERT_AFTER = 12
 
 _FETCH_TIMEOUT_S = 20
 _MAX_BODY_BYTES = 5 * 1024 * 1024
@@ -270,13 +274,11 @@ async def poll_subscription(sub, *, analysis_budget: int) -> dict:
     stats = {"new": 0, "analyzed": 0, "errors": 0, "deferred": 0, "busy": False}
     entries = await asyncio.to_thread(fetch_entries, sub["feed_url"])
 
+    # Subscribing (or resuming after a pause, which clears last_polled_at) must
+    # not trigger a backfill: everything already in the feed is recorded as
+    # seen-but-never-analyzed.
     first_poll = not sub["last_polled_at"]
-    # A paused user's entries are recorded as seen-but-never-analyzed too, so
-    # resuming doesn't dump the whole paused window into the LLM queue.
-    paused = bool(sub["paused"])
-    # Subscribing must not trigger a backfill: everything already in the feed
-    # is recorded as seen-but-never-analyzed.
-    status = "seeded" if first_poll or paused else "pending"
+    status = "seeded" if first_poll else "pending"
     for e in entries:
         # Shorts stay in the ledger (so they never look new later) but are
         # never analyzed; first-poll entries are already 'seeded'.
@@ -285,7 +287,7 @@ async def poll_subscription(sub, *, analysis_budget: int) -> dict:
                                      status=entry_status, published_at=e.get("published", "")):
             stats["new"] += 1
     mark_subscription_polled(sub["id"])
-    if first_poll or paused:
+    if first_poll:
         return stats
 
     # Shorts queued before this rule existed would otherwise hold pending slots.
@@ -324,7 +326,7 @@ async def poll_subscription(sub, *, analysis_budget: int) -> dict:
 async def poll_all_subscriptions() -> dict:
     """One cycle over every subscription. Per-subscription failures are
     contained; the cycle-wide analysis ceiling bounds LLM spend."""
-    from bot.db import get_all_subscriptions
+    from bot.db import get_all_subscriptions, record_subscription_poll_failure
 
     totals = {"subscriptions": 0, "new": 0, "analyzed": 0, "errors": 0, "feed_errors": 0}
     budget = MAX_ANALYSES_PER_CYCLE
@@ -332,14 +334,22 @@ async def poll_all_subscriptions() -> dict:
         totals["subscriptions"] += 1
         try:
             stats = await poll_subscription(sub, analysis_budget=budget)
-        except Exception:
+        except Exception as e:
             totals["feed_errors"] += 1
-            # Generic WARNING message so the error scanner clusters every channel's
-            # failure into one group; the per-subscription details go to INFO
-            # (stdout logs only, not error_log / GitHub).
-            logger.info("poll failed detail: subscription %s (%s)",
-                        sub["id"], sub["feed_url"])
-            logger.warning("poll failed for a YouTube feed subscription", exc_info=True)
+            streak = record_subscription_poll_failure(sub["id"])
+            # Per-subscription details go to INFO (stdout logs only, not
+            # error_log / GitHub).
+            logger.info("poll failed detail: subscription %s (%s), %d in a row: %r",
+                        sub["id"], sub["feed_url"], streak, e)
+            # Fetch errors (HTTP status, network) are routinely transient, so they
+            # warn once per streak; anything else is our bug and warns every time.
+            # Generic message so the error scanner clusters every channel into
+            # one group.
+            if not isinstance(e, (httpx.HTTPError, FeedError)):
+                logger.warning("poll failed for a feed subscription", exc_info=True)
+            elif streak == FEED_FAILURE_ALERT_AFTER:
+                logger.warning("feed subscription failing %d polls in a row",
+                               FEED_FAILURE_ALERT_AFTER, exc_info=True)
             continue
         budget -= stats["analyzed"]
         totals["new"] += stats["new"]

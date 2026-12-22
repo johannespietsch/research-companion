@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -249,18 +250,26 @@ class TestPollSubscription:
         stats = polling.poll()
         assert stats["new"] == 0 and stats["analyzed"] == 0
 
-    def test_paused_user_records_but_never_analyzes(self, polling):
+    def test_paused_user_is_not_polled(self, polling):
         polling.entries = []
         polling.poll()  # seed (empty)
         polling.db.set_channels_paused(polling.user_id, True)
+        assert polling.sub_id not in [s["id"] for s in polling.db.get_all_subscriptions()]
+        # Resuming re-seeds: what dropped while paused isn't backfilled.
+        polling.db.set_channels_paused(polling.user_id, False)
         polling.entries = [{"url": "https://ex.com/new", "title": "New"}]
         stats = polling.poll()
         assert stats["new"] == 1 and stats["analyzed"] == 0
-        assert polling.analyzed == []
         assert polling.statuses() == {"https://ex.com/new": "seeded"}
-        # Resuming doesn't backfill what dropped while paused.
-        polling.db.set_channels_paused(polling.user_id, False)
-        assert polling.poll()["analyzed"] == 0
+        # ...and the poll after that analyzes new drops as normal.
+        polling.entries.append({"url": "https://ex.com/newer", "title": "Newer"})
+        assert polling.poll()["analyzed"] == 1
+
+    def test_repeated_pause_does_not_reseed(self, polling):
+        polling.poll()  # seed
+        polling.db.set_channels_paused(polling.user_id, False)  # already active
+        polling.entries = [{"url": "https://ex.com/new", "title": "New"}]
+        assert polling.poll()["analyzed"] == 1
 
     def test_done_entry_links_item_and_verdict(self, polling):
         polling.entries = []
@@ -385,6 +394,76 @@ class TestPollAllSubscriptions:
         totals = asyncio.run(monitor.poll_all_subscriptions())
         assert totals["analyzed"] == 2
         assert sorted(analyzed) == sorted([ua, ub])  # one personalized run each
+
+
+class TestFeedFailureAlerting:
+    @pytest.fixture
+    def failing(self, db, monkeypatch):
+        """One subscription whose feed raises ctx.error (None → healthy)."""
+        from bot import monitor
+
+        ctx = SimpleNamespace(error=None, db=db)
+        uid = db.upsert_user_by_email("f@example.com")
+        ctx.sub_id = db.add_subscription(uid, "https://www.youtube.com/feeds/videos.xml?channel_id=X")
+
+        def fetch(feed_url):
+            if ctx.error is not None:
+                raise ctx.error
+            return []
+
+        monkeypatch.setattr(monitor, "fetch_entries", fetch)
+        ctx.cycle = lambda: asyncio.run(monitor.poll_all_subscriptions())
+        ctx.streak = lambda: next(
+            s["consecutive_failures"] for s in db.get_all_subscriptions() if s["id"] == ctx.sub_id)
+        return ctx
+
+    @staticmethod
+    def _http_503():
+        import httpx
+        req = httpx.Request("GET", "https://www.youtube.com/feeds/videos.xml")
+        return httpx.HTTPStatusError("503", request=req, response=httpx.Response(503, request=req))
+
+    @staticmethod
+    def _warnings(caplog):
+        return [r for r in caplog.records if r.name == "bot.monitor" and r.levelno >= logging.WARNING]
+
+    def test_transient_http_errors_warn_only_once_per_streak(self, failing, caplog):
+        from bot import monitor
+
+        failing.error = self._http_503()
+        with caplog.at_level(logging.INFO, logger="bot.monitor"):
+            for _ in range(monitor.FEED_FAILURE_ALERT_AFTER - 1):
+                assert failing.cycle()["feed_errors"] == 1
+            assert self._warnings(caplog) == []
+            failing.cycle()  # streak reaches the threshold
+            assert len(self._warnings(caplog)) == 1
+            failing.cycle()  # still failing: no repeat alert
+            assert len(self._warnings(caplog)) == 1
+        assert failing.streak() == monitor.FEED_FAILURE_ALERT_AFTER + 1
+
+    def test_success_resets_the_streak(self, failing):
+        failing.error = self._http_503()
+        failing.cycle()
+        failing.cycle()
+        assert failing.streak() == 2
+        failing.error = None
+        failing.cycle()
+        assert failing.streak() == 0
+
+    def test_unexpected_error_warns_immediately(self, failing, caplog):
+        failing.error = KeyError("bug")
+        with caplog.at_level(logging.INFO, logger="bot.monitor"):
+            failing.cycle()
+        assert len(self._warnings(caplog)) == 1
+
+    def test_resume_clears_the_streak(self, failing):
+        failing.error = self._http_503()
+        failing.cycle()
+        uid = failing.db._get_conn().execute(
+            "SELECT user_id FROM subscriptions WHERE id = ?", (failing.sub_id,)).fetchone()[0]
+        failing.db.set_channels_paused(uid, True)
+        failing.db.set_channels_paused(uid, False)
+        assert failing.streak() == 0
 
 
 # ---------------------------------------------------------------------------
