@@ -528,8 +528,8 @@ def _init() -> None:
                        "digest_opt_out INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "users", "digest_last_sent_at",
                        "digest_last_sent_at TEXT NOT NULL DEFAULT ''")
-        # Channel monitoring master switch: while set, the poller still records
-        # new feed entries but never analyzes them (no LLM spend).
+        # Channel monitoring master switch: while set, the poller skips the
+        # user's subscriptions entirely (no feed fetches, no LLM spend).
         _ensure_column(conn, "users", "channels_paused",
                        "channels_paused INTEGER NOT NULL DEFAULT 0")
         conn.execute(_CREATE_LLM_CALLS_SQL)
@@ -546,6 +546,10 @@ def _init() -> None:
         conn.execute(_CREATE_SUGGESTION_SIGNALS_SQL)
         conn.execute(_CREATE_SUBSCRIPTIONS_SQL)
         conn.execute(_CREATE_SUBSCRIPTION_ITEMS_SQL)
+        # Feed fetches failed in a row — the poller only alerts on a streak, not
+        # on YouTube's routine transient 404/5xx.
+        _ensure_column(conn, "subscriptions", "consecutive_failures",
+                       "consecutive_failures INTEGER NOT NULL DEFAULT 0")
         # When the feed says the entry was published (ISO, UTC; '' if unknown
         # or recorded before this column) — lets the monitor wait for a fresh
         # video's captions instead of summarising a wrong-language track.
@@ -1086,12 +1090,14 @@ def get_subscriptions(user_id: int) -> list[sqlite3.Row]:
 
 
 def get_all_subscriptions() -> list[sqlite3.Row]:
-    """Every subscription across users — the poller's worklist."""
+    """Every active subscription across users — the poller's worklist.
+    Paused users' subscriptions are left out, so they cost no feed fetches."""
     with _get_conn() as conn:
         return conn.execute(
             "SELECT s.id, s.user_id, s.feed_url, s.title, s.source_kind, s.last_polled_at, "
-            "COALESCE(u.channels_paused, 0) AS paused "
-            "FROM subscriptions s LEFT JOIN users u ON u.id = s.user_id ORDER BY s.id"
+            "s.consecutive_failures "
+            "FROM subscriptions s LEFT JOIN users u ON u.id = s.user_id "
+            "WHERE COALESCE(u.channels_paused, 0) = 0 ORDER BY s.id"
         ).fetchall()
 
 
@@ -1104,13 +1110,27 @@ def get_channels_paused(user_id: int) -> bool:
 
 
 def set_channels_paused(user_id: int, paused: bool) -> bool:
-    """Pause/resume all of a user's channels. Returns False for unknown users."""
+    """Pause/resume all of a user's channels. Returns False for unknown users.
+
+    Resuming clears last_polled_at so the next poll re-seeds: whatever dropped
+    while paused is recorded as seen, not dumped into the LLM queue."""
     with _get_conn() as conn:
-        cur = conn.execute(
+        row = conn.execute(
+            "SELECT channels_paused FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        conn.execute(
             "UPDATE users SET channels_paused = ? WHERE id = ?",
             (1 if paused else 0, user_id),
         )
-        return cur.rowcount > 0
+        if row["channels_paused"] and not paused:
+            conn.execute(
+                "UPDATE subscriptions SET last_polled_at = '', consecutive_failures = 0 "
+                "WHERE user_id = ?",
+                (user_id,),
+            )
+        return True
 
 
 def delete_subscription(sub_id: int, user_id: int) -> bool:
@@ -1131,9 +1151,24 @@ def delete_subscription(sub_id: int, user_id: int) -> bool:
 def mark_subscription_polled(sub_id: int) -> None:
     with _get_conn() as conn:
         conn.execute(
-            "UPDATE subscriptions SET last_polled_at = ? WHERE id = ?",
+            "UPDATE subscriptions SET last_polled_at = ?, consecutive_failures = 0 "
+            "WHERE id = ?",
             (_utcnow_iso(), sub_id),
         )
+
+
+def record_subscription_poll_failure(sub_id: int) -> int:
+    """Bump the failed-fetch streak; returns the new streak length."""
+    with _get_conn() as conn:
+        conn.execute(
+            "UPDATE subscriptions SET consecutive_failures = consecutive_failures + 1 "
+            "WHERE id = ?",
+            (sub_id,),
+        )
+        row = conn.execute(
+            "SELECT consecutive_failures FROM subscriptions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        return row["consecutive_failures"] if row else 0
 
 
 def record_subscription_entry(
